@@ -55,8 +55,10 @@ class MonitoredHandler(QueueHandler):
             super().handle_one_request()
         finally:
             if self.status is not None:
-                method = self.command if self.command in METHODS else "OTHER"
-                route = self.path if self.path in ROUTES else "unknown"
+                method = getattr(self, "command", "")
+                route = getattr(self, "path", "")
+                method = method if method in METHODS else "OTHER"
+                route = route if route in ROUTES else "unknown"
                 labels = (method, route, str(self.status))
                 REQUESTS.labels(*labels).inc()
                 LATENCY.labels(method, route).observe(perf_counter() - started)
