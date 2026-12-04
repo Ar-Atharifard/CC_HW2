@@ -13,6 +13,7 @@ def validate(name: str) -> str:
     name = name.strip()
     if not 1 <= len(name) <= 40:
         raise ValueError("invalid name")
+    name.encode("utf-8")
     return name
 
 
@@ -27,7 +28,7 @@ def _read(path: Path) -> list[str]:
 def _locked(path: Path):
     # Replacing queue.txt changes its inode, so every worker locks a separate,
     # stable file. A fresh descriptor also serializes threads.
-    with path.with_suffix(".lock").open("a") as lock:
+    with path.with_name(path.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -46,6 +47,8 @@ def join(path: str | Path, name: str) -> int:
 def take(path: str | Path) -> str:
     """Remove and return the oldest name."""
     path = Path(path)
+    if not path.parent.is_dir():
+        raise LookupError("empty")
     with _locked(path):
         names = _read(path)
         if not names:
