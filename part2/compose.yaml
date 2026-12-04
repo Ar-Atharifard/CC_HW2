@@ -1,12 +1,18 @@
 services:
   app:
     build: .
-    ports:
-      - "${APP_PORT}:8000"
     environment:
       PORT: "8000"
       DATA_DIR: /data
     volumes:
       - queue-data:/data
+  proxy:
+    image: nginx:alpine
+    depends_on:
+      - app
+    ports:
+      - "${APP_PORT}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
 volumes:
   queue-data:
