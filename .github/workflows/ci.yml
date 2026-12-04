@@ -1,0 +1,185 @@
+name: Queue CI and release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: part2/Dockerfile
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install ruff==0.11.13
+          ruff check part2/app/
+
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: part2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r requirements-dev.txt
+          pytest
+
+  build:
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          day=$(git show -s --format=%ct HEAD)
+          echo "value=v$(date -u -d "@$day" +%Y.%m.%d)-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Build and verify image
+        run: |
+          docker build \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t lab-queue:ci part2
+          docker image inspect --format 'Built image {{.Id}}' lab-queue:ci
+      - name: Save tested release image
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        run: docker save lab-queue:ci | gzip > queue.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        with:
+          name: queue-image
+          path: queue.tar.gz
+          retention-days: 7
+
+  push:
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      released: ${{ steps.current.outputs.value }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: current
+        name: Require current default-branch head
+        run: |
+          head=$(git ls-remote --exit-code origin "$GITHUB_REF" | cut -f1)
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "This run was superseded by $head."
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.current.outputs.value == 'true'
+        with:
+          name: queue-image
+      - uses: docker/login-action@v3
+        if: steps.current.outputs.value == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish version and latest
+        if: steps.current.outputs.value == 'true'
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lab-queue"
+          release="$image:$VERSION"
+          if docker buildx imagetools inspect "$release" > manifest.log 2>&1; then
+            docker pull "$release"
+            revision=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$release")
+            test "$revision" = "$GITHUB_SHA"
+            echo "Reusing the existing versioned image."
+          elif grep -qiE 'not found|manifest unknown' manifest.log; then
+            docker load -i queue.tar.gz
+            docker image inspect --format 'Transferred image {{.Id}}' lab-queue:ci
+            docker tag lab-queue:ci "$release"
+            docker push "$release"
+          else
+            cat manifest.log
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false -t "$image:latest" "$release"
+          docker buildx imagetools inspect "$release"
+          docker buildx imagetools inspect "$image:latest"
+
+  tag:
+    runs-on: ubuntu-latest
+    needs: [build, push]
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && needs.push.outputs.released == 'true'
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create immutable annotated tag
+        run: |
+          ref="refs/tags/$VERSION"
+          if git show-ref --verify --quiet "$ref"; then
+            test "$(git cat-file -t "$ref")" = tag
+            test "$(git rev-parse "$ref^{commit}")" = "$GITHUB_SHA"
+          else
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+              tag -a "$VERSION" "$GITHUB_SHA" -m "Release of commit $GITHUB_SHA"
+            git push origin "$ref"
+          fi
+          git show --no-patch "$ref"
+
+  pages:
+    runs-on: ubuntu-latest
+    needs: [build, tag]
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages-publication
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stamp the deployed copy
+        run: |
+          python - <<'PY'
+          import html
+          import os
+          from pathlib import Path
+          page = Path("part2/site/index.html")
+          source = page.read_text(encoding="utf-8")
+          assert 'id="version">__VERSION__<' in source
+          page.write_text(source.replace("__VERSION__", html.escape(os.environ["VERSION"])), encoding="utf-8")
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: part2/site
+      - uses: actions/deploy-pages@v4
+        id: publish
