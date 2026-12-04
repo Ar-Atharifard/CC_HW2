@@ -37,11 +37,13 @@ def join(path: str | Path, name: str) -> int:
     """Append a validated name and return the new queue length."""
     name = validate(name)
     path = Path(path)
-    with _locked(path):
-        size = len(_read(path))
-        with path.open("a", encoding="utf-8") as file:
-            file.write(name + "\n")
-        return size + 1
+    with _locked(path), path.open("a+", encoding="utf-8") as file:
+        file.seek(0)
+        contents = file.read()
+        if contents and not contents.endswith("\n"):
+            file.write("\n")
+        file.write(name + "\n")
+        return len(contents.splitlines()) + 1
 
 
 def take(path: str | Path) -> str:

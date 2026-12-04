@@ -38,7 +38,7 @@ class QueueHandler(BaseHTTPRequestHandler):
         if self.path == "/join":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 1 <= length <= 8192:
+                if length < 1:
                     raise ValueError("invalid body length")
                 payload = json.loads(self.rfile.read(length))
                 name = payload.get("name") if isinstance(payload, dict) else None
