@@ -1,6 +1,10 @@
 """Queue stored as one UTF-8 name per line."""
 
+import fcntl
+import os
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def validate(name: str) -> str:
@@ -19,21 +23,42 @@ def _read(path: Path) -> list[str]:
         return []
 
 
+@contextmanager
+def _locked(path: Path):
+    # Replacing queue.txt changes its inode, so every worker locks a separate,
+    # stable file. A fresh descriptor also serializes threads.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def join(path: str | Path, name: str) -> int:
     """Append a validated name and return the new queue length."""
     name = validate(name)
     path = Path(path)
-    names = _read(path)
-    with path.open("a", encoding="utf-8") as file:
-        file.write(name + "\n")
-    return len(names) + 1
+    with _locked(path):
+        size = len(_read(path))
+        with path.open("a", encoding="utf-8") as file:
+            file.write(name + "\n")
+        return size + 1
 
 
 def take(path: str | Path) -> str:
     """Remove and return the oldest name."""
     path = Path(path)
-    names = _read(path)
-    if not names:
-        raise LookupError("empty")
-    path.write_text("".join(name + "\n" for name in names[1:]), encoding="utf-8")
-    return names[0]
+    with _locked(path):
+        names = _read(path)
+        if not names:
+            raise LookupError("empty")
+        temp_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
+            ) as file:
+                temp_path = Path(file.name)
+                file.writelines(name + "\n" for name in names[1:])
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        return names[0]
