@@ -1,0 +1,8 @@
+FROM python:3.12-slim
+WORKDIR /srv
+COPY requirements-redis.txt .
+RUN pip install --no-cache-dir -r requirements-redis.txt
+COPY app/ app/
+COPY redis_backend/ redis_backend/
+EXPOSE 8000
+CMD ["python", "-m", "redis_backend.server"]
